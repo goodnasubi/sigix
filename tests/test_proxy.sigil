@@ -411,6 +411,21 @@ pub fn run_routes_tests() -> Bool
       }
     }
   }
+  if !config_ok(&"{\"routes\":[{\"prefix\":\"/\",\"type\":\"static\",\"root\":\"/a\",\"static_auth\":\"[::1]:9000\",\"cache_control\":\"no-store\"}]}") {
+    return fail(&"routes: static_auth の IPv6 宛先");
+  }
+  if config_ok(&"{\"routes\":[{\"prefix\":\"/\",\"type\":\"static\",\"root\":\"/a\",\"static_auth\":\"localhost:9000\"}]}") {
+    return fail(&"routes: static_auth のホスト名");
+  }
+  if config_ok(&"{\"routes\":[{\"prefix\":\"/\",\"type\":\"static\",\"root\":\"/a\",\"static_auth\":null}]}") {
+    return fail(&"routes: static_auth の不正な型");
+  }
+  if config_ok(&"{\"routes\":[{\"prefix\":\"/\",\"type\":\"static\",\"root\":\"/a\",\"static_auth\":\"127.0.0.1:9000\",\"cache_control\":\"public\"}]}") {
+    return fail(&"routes: static_auth とキャッシュ指定の競合");
+  }
+  if config_ok(&"{\"routes\":[{\"prefix\":\"/\",\"type\":\"proxy\",\"backends\":[\"127.0.0.1:9001\"],\"static_auth\":\"127.0.0.1:9000\"}]}") {
+    return fail(&"routes: proxy の static_auth");
+  }
   if config_ok(&"not json") {
     return fail(&"routes: JSON でない");
   }

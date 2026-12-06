@@ -58,4 +58,8 @@ echo "=== 7. Running cache integration tests ==="
 echo "=== 8. Running PROXY protocol v2 integration tests ==="
 ./tests/e2e_proxy_v2.sh "$TMP_DIR/sigix"
 
+echo "=== 9. Running static authorization integration tests (evaluator and native) ==="
+python3 tests/e2e_static_auth.py "$SIGIL" run --root . main.sigil main
+python3 tests/e2e_static_auth.py "$TMP_DIR/sigix"
+
 echo "=== All tests passed successfully! Evaluator and native match verified. ==="

@@ -34,7 +34,7 @@ Sigil にはまだ argv を直接受ける API が無いため、引数は 1 つ
 - ファイルは ADR 0049 の `Dir` 経由で `follow_symlinks(false)` で開く（シンボリックリンクは配信しない）。
 - 上限を超えるファイルは全体を読まず、固定本体の 500 を返す。読み取りは 16 KiB 単位。
 - ドットファイルは配信する（隠さない）。
-- アクセスログ（標準出力）: `時刻(unix秒) メソッド 経路 HTTP/1.x 状態 バイト数`。応答の送信前に書く。HEAD は 0 バイト。
+- 既定のアクセスログ（標準出力）: `時刻(unix秒) メソッド 経路 HTTP/1.x 状態 バイト数`。応答の送信前に書く。HEAD は 0 バイト。
 
 ## 設定ファイルとリバースプロキシ（段階 2）
 
@@ -67,6 +67,32 @@ Sigil にはまだ argv を直接受ける API が無いため、引数は 1 つ
 - 応答は全体を読んでから返す（ストリーミングなし。上流の応答は `Content-Length`・チャンク・接続の切断のどれかで終わりを決める。`Content-Length` と `Transfer-Encoding` の併記、食い違う `Content-Length`、1xx、未対応の転送符号は 502）。応答の解釈は sigix の中の最小実装（`sigix/respparse.sigil`。言語側に `HttpResponseParser` が入ったら置き換える）。
 - 条件付き GET: 静的ファイルに `ETag`（大きさと更新時刻から作る強い検証子）と `Last-Modified` を付け、`If-None-Match`（優先）・`If-Modified-Since`（IMF-fixdate のみ）が合えば本文を読まずに 304。`File.byte_len` / `File.mtime`（sigil ADR 0049 決定 8）を使う。
 - アクセスログはプロキシの経路だけ末尾に `転送先 上流の状態` が付く: `1763784000 GET /api/v1/users HTTP/1.1 200 1024 127.0.0.1:9000 200`。502 のときの上流の状態は `-`。キャッシュヒット時は転送先が `cache` になる。
+
+## 静的配信の認可参照（Issue #11）
+
+静的経路に `static_auth` を指定すると、GET・HEAD ごとに配信の可否をアプリへ問い合わせる。
+
+```json
+{
+  "connect_timeout_ms": 250,
+  "read_timeout_ms": 500,
+  "routes": [
+    {
+      "prefix": "/attachments/",
+      "type": "static",
+      "root": "/srv/attachments",
+      "static_auth": "127.0.0.1:9000"
+    }
+  ]
+}
+```
+
+- `static_auth` は静的経路にだけ指定できる。宛先は数値 IP とポート（IPv6 は `[::1]:9000`）で固定する。通信は平文 HTTP のため、信頼できるループバックまたは閉じたネットワークで使う。保護対象を、別の認可なし経路から配信できる配置にはしない。
+- sigix は固定の `POST /static-auth HTTP/1.1` を送る。ヘッダは設定値から作る `Host`、`Content-Type: text/plain; charset=utf-8`、`Connection: close`、本文のバイト数を示す `Content-Length`。本文は UTF-8 の対象パス（末尾改行なし）。経路接頭辞と、静的配信と同じ検証を通して一度だけ百分率復号したファイル相対パスから組み立てる。例えば `/attachments/%61.png?x=1` は `/attachments/a.png`、`/attachments/docs/` は `/attachments/docs/index.html` を送る。アプリは本文をそのまま対象の識別に使う。クライアントのヘッダ・クエリ・本文・接続元情報は送らない。
+- 許可は HTTP/1.0 または HTTP/1.1 の **200** と `Content-Length: 1`、本文の ASCII `1` で返す。アプリは確定状態を参照してから許可を返す。多重転送やリダイレクトの追跡は行わない。
+- 拒否、接続不能、時間切れ、不正応答はすべて同じ `404 Not Found`。この場合、対象ファイルを開かず、ファイルの存在やメタデータを示さない。保護経路の不正なパスや GET・HEAD 以外の要求にも同じ 404 を返す。認可に成功した要求は通常の静的配信へ進む（条件付き要求を含む）。
+- 接続と問い合わせにはそれぞれ既存の `connect_timeout_ms` と `read_timeout_ms` を使う。保護経路のすべての応答に `Cache-Control: no-store` を付ける。保護経路に `cache_control` を併記するときは `no-store` のみ指定できる。
+- 保護経路のアクセスログは `時刻(unix秒) static-auth 状態` のみ。要求パス、ヘッダ、認可先、認可応答の詳細は記録しない。未設定の経路では既存の静的配信・プロキシのログと応答を使う。
 
 ## PROXY protocol v2 の受付（aegis-waf など前段の後ろで動かす）
 

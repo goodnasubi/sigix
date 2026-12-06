@@ -176,7 +176,7 @@ fn not_modified_response(tag: &Bytes, mtime: Int, cache_control: &Option<String>
   return with_cache_control(res, &cache_control);
 }
 
-fn index_of(rel: &String) -> String
+pub fn index_of(rel: &String) -> String
   intent "ディレクトリの相対パスから、その直下の index.html の相対パスを作る"
   requires none
   ensures none
@@ -227,22 +227,27 @@ pub fn static_response_with_cache_control(root: &String, max_body: Int, req: &Ht
   if method != "GET" && method != "HEAD" {
     return plain(405, &"Method Not Allowed\n").with_header(&"allow", &"GET, HEAD".as_bytes());
   }
-  match decode_target(&rel_path) {
-    None => {
-      return plain(400, &"Bad Request\n");
+  return match decode_target(&rel_path) {
+    None => plain(400, &"Bad Request\n"),
+    Some(target) => serve_target(&root, max_body, &req, &target, &full_path, &cache_control),
+  };
+}
+
+pub fn serve_target(root: &String, max_body: Int, req: &HttpRequest, target: &Target, full_path: &Bytes, cache_control: &Option<String>) -> HttpResponse
+  intent "検査済みの対象を公開ルートから配信する"
+  requires 1 <= max_body
+  ensures none
+  effects fs
+{
+  let cond = Cond { inm: req.header(&"if-none-match"), ims: req.header(&"if-modified-since") };
+  match fs.open_dir(&Path.new(&root)) {
+    Err(_) => {
+      return plain(500, &"Internal Server Error\n");
     }
-    Some(target) => {
-      let cond = Cond { inm: req.header(&"if-none-match"), ims: req.header(&"if-modified-since") };
-      match fs.open_dir(&Path.new(&root)) {
-        Err(_) => {
-          return plain(500, &"Internal Server Error\n");
-        }
-        Ok(dir) => {
-          let res = lookup(&dir, &target, &full_path, max_body, &cond, &cache_control);
-          let _ = dir.close();
-          return res;
-        }
-      }
+    Ok(dir) => {
+      let res = lookup(&dir, &target, &full_path, max_body, &cond, &cache_control);
+      let _ = dir.close();
+      return res;
     }
   }
 }

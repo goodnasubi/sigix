@@ -302,7 +302,7 @@ fn converse(c: &mut TcpClient, wire: &Bytes, no_body: Bool, max_body: Int) -> By
 }
 
 // 上流へ送って応答全体を読む。空の Bytes は失敗（接続不可・時間切れ・読み取り失敗・上限超過）。
-fn exchange(host: String, port: Int, wire: Bytes, no_body: Bool, max_body: Int, connect_ms: Int, read_ms: Int) -> Bytes
+pub fn exchange(host: String, port: Int, wire: Bytes, no_body: Bool, max_body: Int, connect_ms: Int, read_ms: Int) -> Bytes
   intent "上流へ接続し（connect_ms 以内）、要求を送って応答を読む（接続の成功後 read_ms 以内。接続の所要時間とは独立）。失敗は空の Bytes"
   requires 1 <= connect_ms && 1 <= read_ms
   ensures none
