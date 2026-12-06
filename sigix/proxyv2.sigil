@@ -136,6 +136,18 @@ fn ipv6_text(b: &Bytes, off: Int) -> String
   ensures none
   effects none
 {
+  // IPv4 射影アドレス（::ffff:a.b.c.d）は IPv4 の表記で返す（許可リストと照合するため。`normalize_peer` と同じ結果）
+  let mut mapped = at(&b, off + 10) == 255 && at(&b, off + 11) == 255;
+  let mut z = 0;
+  while z < 10 {
+    if at(&b, off + z) != 0 {
+      mapped = false;
+    }
+    z = z + 1;
+  }
+  if mapped {
+    return ipv4_text(&b, off + 12);
+  }
   let mut groups = List.new();
   let mut i = 0;
   while i < 8 {

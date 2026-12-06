@@ -163,6 +163,37 @@ fn v6_body(src_first: Int, src_second: Int, src_last: Int) -> Bytes
   return x;
 }
 
+fn mapped_body(a: Int, b: Int, c: Int, d: Int) -> Bytes
+  intent "TCP over IPv6 のアドレス部。送信元は IPv4 射影アドレス ::ffff:a.b.c.d、宛先は ::2、ポートは 40000・443"
+  requires none
+  ensures none
+  effects none
+{
+  let mut x = Bytes.new();
+  let mut i = 0;
+  while i < 10 {
+    x.push(0);
+    i = i + 1;
+  }
+  x.push(255);
+  x.push(255);
+  x.push(a);
+  x.push(b);
+  x.push(c);
+  x.push(d);
+  let mut j = 0;
+  while j < 15 {
+    x.push(0);
+    j = j + 1;
+  }
+  x.push(2);
+  x.push(156);
+  x.push(64);
+  x.push(1);
+  x.push(187);
+  return x;
+}
+
 pub fn run_proxy_v2_tests() -> Bool
   intent "PROXY protocol v2 の受付の解釈（IPv4・IPv6・SSL TLV・LOCAL・UNSPEC・拒否）をテストする"
   requires none
@@ -197,6 +228,11 @@ pub fn run_proxy_v2_tests() -> Bool
   }
   if !parses_to(&header(33, 33, &v6_body(254, 128, 10)), &"fe80::a", false) {
     return fail(&"proxyv2: ipv6 link local");
+  }
+
+  // IPv4 射影アドレスは IPv4 の表記にそろえる（許可リストの 127.0.0.1 と照合できる）
+  if !parses_to(&header(33, 33, &mapped_body(127, 0, 0, 1)), &"127.0.0.1", false) {
+    return fail(&"proxyv2: ipv4-mapped ipv6");
   }
 
   // LOCAL は接続元を変えない。UNSPEC は接続元なし
