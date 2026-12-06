@@ -17,6 +17,9 @@ use tests.test_proxy.run_forward_tests;
 use tests.test_proxy.run_header_tests;
 use tests.test_proxy.run_response_tests;
 use tests.test_proxy.run_routes_tests;
+use tests.test_proxyv2.run_proxy_v2_config_tests;
+use tests.test_proxyv2.run_proxy_v2_header_tests;
+use tests.test_proxyv2.run_proxy_v2_tests;
 use tests.test_serve.run_log_tests;
 use tests.test_serve.run_serve_tests;
 use tests.test_target.run_target_tests;
@@ -80,6 +83,15 @@ pub fn main() -> Int
   }
   if !run_cache_routes_config_tests() {
     return 18;
+  }
+  if !run_proxy_v2_tests() {
+    return 19;
+  }
+  if !run_proxy_v2_header_tests() {
+    return 20;
+  }
+  if !run_proxy_v2_config_tests() {
+    return 21;
   }
   return 0;
 }

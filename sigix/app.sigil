@@ -8,6 +8,7 @@ use sigix.cache.try_cache_get;
 use sigix.cache.try_cache_invalidate;
 use sigix.cache.try_cache_put;
 use sigix.headers.source;
+use sigix.headers.source_tls;
 use sigix.proxy.forward;
 use sigix.routes.Settings;
 use sigix.routes.find_route;
@@ -61,7 +62,7 @@ fn rest_of(path: &Bytes, prefix_len: Int) -> Bytes
   return sub(&path, prefix_len, path.byte_len());
 }
 
-pub fn handle(settings: &Settings, cursors: &Lock<List<Int>>, max_body: Int, peer: &Option<String>, req: &HttpRequest) -> HttpResponse
+pub fn handle(settings: &Settings, cursors: &Lock<List<Int>>, max_body: Int, peer: &Option<String>, tls: Bool, req: &HttpRequest) -> HttpResponse
   intent "要求を経路接頭辞で静的配信かプロキシに振り分けて応答を返し、アクセスログを 1 行出す"
   requires 1 <= max_body
   ensures none
@@ -90,7 +91,7 @@ pub fn handle(settings: &Settings, cursors: &Lock<List<Int>>, max_body: Int, pee
               Some(text) => {
                 let ip = normalize_peer(&text);
                 let trusted = is_trusted(&ip, &settings.trusted);
-                src = source(trusted, &Some(ip));
+                src = source_tls(trusted, &Some(ip), tls);
               }
             }
             if route.cache.is_some() {

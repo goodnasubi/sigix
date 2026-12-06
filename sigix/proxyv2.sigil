@@ -1,0 +1,370 @@
+module sigix.proxyv2
+  targets server
+  trust none
+
+use sigix.allowlist.is_trusted;
+use sigix.allowlist.normalize_peer;
+use sigix.text.decimal;
+use sigix.text.hex;
+
+// PROXY protocol v2 の受付（goodnasubi/sigix Issue #9）。aegis-waf などの前段が、接続の先頭に 1 回だけ付けるバイナリのヘッダーを解釈する。
+// 仕様: HAProxy PROXY protocol v2（12 バイトの署名 + 版/命令 + 族/種別 + 長さ + アドレス + TLV）。
+//
+// - 受け付けるのは、命令 PROXY（1）の TCP over IPv4（0x11）・TCP over IPv6（0x21）・UNSPEC（0x00）と、命令 LOCAL（0）。
+//   UDP・UNIX ソケット・未知の族、版が 2 でないもの、長さが残りと合わないものは拒否する（fail-closed）。
+// - LOCAL（前段の健全性確認など）は接続元を変えない。UNSPEC は接続元が不明（直前の接続元のまま）。
+// - TLV: PP2_TYPE_SSL（0x20）の client ビットに PP2_CLIENT_SSL（0x01）があれば「前段が TLS を終端した」と見なす。
+//   TLV の長さが範囲を超えるものは拒否する。そのほかの TLV（AUTHORITY など）は読み飛ばす。
+// - ヘッダー全体は 16 + 長さ。上限 2048 バイト（超えるものは拒否）。
+
+pub struct ProxyInfo {
+  local: Bool,
+  src_ip: Option<String>,
+  tls: Bool,
+}
+
+pub fn max_header_total() -> Int
+  intent "PROXY v2 ヘッダー全体の上限（バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 2048;
+}
+
+fn signature() -> Bytes
+  intent "PROXY v2 の 12 バイトの署名"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = Bytes.new();
+  s.push(13);
+  s.push(10);
+  s.push(13);
+  s.push(10);
+  s.push(0);
+  s.push(13);
+  s.push(10);
+  s.push(81);
+  s.push(85);
+  s.push(73);
+  s.push(84);
+  s.push(10);
+  return s;
+}
+
+fn at(b: &Bytes, i: Int) -> Int
+  intent "i 番目のバイト（範囲外は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.get(i).unwrap_or(0);
+}
+
+// 先頭 16 バイトから、ヘッダー全体の長さ（16 + 長さ）を求める。署名・版・命令・族が受け付けられないものは Err。
+pub fn total_length(first16: &Bytes) -> Result<Int, String>
+  intent "先頭 16 バイトを検査してヘッダー全体の長さを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if first16.byte_len() != 16 {
+    return Err("sigix: PROXY v2 ヘッダーが短すぎます");
+  }
+  let sig = signature();
+  let mut i = 0;
+  while i < 12 {
+    if at(&first16, i) != at(&sig, i) {
+      return Err("sigix: PROXY v2 の署名が一致しません");
+    }
+    i = i + 1;
+  }
+  let ver_cmd = at(&first16, 12);
+  if ver_cmd / 16 != 2 {
+    return Err("sigix: PROXY の版が 2 ではありません");
+  }
+  let cmd = ver_cmd % 16;
+  if cmd > 1 {
+    return Err("sigix: PROXY v2 の命令が不正です");
+  }
+  let fam = at(&first16, 13);
+  if cmd == 1 && fam != 0 && fam != 17 && fam != 33 {
+    return Err("sigix: 未対応の PROXY v2 の族・種別です（TCP over IPv4/IPv6 と UNSPEC のみ）");
+  }
+  let total = 16 + at(&first16, 14) * 256 + at(&first16, 15);
+  if total > max_header_total() {
+    return Err("sigix: PROXY v2 ヘッダーが上限を超えています");
+  }
+  return Ok(total);
+}
+
+fn ipv4_text(b: &Bytes, off: Int) -> String
+  intent "4 バイトの IPv4 アドレスを a.b.c.d にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < 4 {
+    if i > 0 {
+      out.push(46);
+    }
+    out.extend(&decimal(at(&b, off + i)));
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn group_at(groups: &List<Int>, i: Int) -> Int
+  intent "16 ビットの値の一覧の i 番目（範囲外は 1。ゼロの連続に数えない）"
+  requires none
+  ensures none
+  effects none
+{
+  return match groups.get(i) {
+    Some(v) => v,
+    None => 1,
+  };
+}
+
+fn ipv6_text(b: &Bytes, off: Int) -> String
+  intent "16 バイトの IPv6 アドレスを小文字の標準形（最長のゼロの連続を :: に圧縮）にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut groups = List.new();
+  let mut i = 0;
+  while i < 8 {
+    groups.push(at(&b, off + i * 2) * 256 + at(&b, off + i * 2 + 1));
+    i = i + 1;
+  }
+  // 最長のゼロの連続（長さ 2 以上）を探す
+  let mut best_start = 0 - 1;
+  let mut best_len = 0;
+  let mut cur_start = 0 - 1;
+  let mut cur_len = 0;
+  let mut k = 0;
+  while k < 8 {
+    if group_at(&groups, k) == 0 {
+      if cur_start < 0 {
+        cur_start = k;
+        cur_len = 0;
+      }
+      cur_len = cur_len + 1;
+      if cur_len > best_len {
+        best_len = cur_len;
+        best_start = cur_start;
+      }
+    } else {
+      cur_start = 0 - 1;
+      cur_len = 0;
+    }
+    k = k + 1;
+  }
+  if best_len < 2 {
+    best_start = 0 - 1;
+  }
+  let mut out = Bytes.new();
+  let mut j = 0;
+  while j < 8 {
+    if j == best_start {
+      out.push(58);
+      out.push(58);
+      j = j + best_len;
+    } else {
+      if j > 0 && j != best_start + best_len {
+        out.push(58);
+      }
+      out.extend(&hex(group_at(&groups, j)));
+      j = j + 1;
+    }
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// TLV の並び（`from` 以降、`end` まで）を検査し、SSL TLV の client ビットに PP2_CLIENT_SSL があれば true。壊れていれば Err。
+fn scan_tlvs(b: &Bytes, from: Int, end: Int) -> Result<Bool, String>
+  intent "TLV を走査し、前段が TLS を終端したか（PP2_TYPE_SSL の PP2_CLIENT_SSL）を返す。長さが範囲を超える TLV は Err"
+  requires none
+  ensures none
+  effects none
+{
+  let mut pos = from;
+  let mut tls = false;
+  while pos < end {
+    if pos + 3 > end {
+      return Err("sigix: PROXY v2 の TLV が途中で切れています");
+    }
+    let kind = at(&b, pos);
+    let len = at(&b, pos + 1) * 256 + at(&b, pos + 2);
+    if pos + 3 + len > end {
+      return Err("sigix: PROXY v2 の TLV の長さが範囲を超えています");
+    }
+    if kind == 32 {
+      if len < 5 {
+        return Err("sigix: PROXY v2 の SSL TLV が短すぎます");
+      }
+      if at(&b, pos + 3) % 2 == 1 {
+        tls = true;
+      }
+    }
+    pos = pos + 3 + len;
+  }
+  return Ok(tls);
+}
+
+pub fn parse_header(data: &Bytes) -> Result<ProxyInfo, String>
+  intent "PROXY v2 ヘッダー全体（署名から TLV の終わりまで）を解釈する。受け付けないものは Err（fail-closed）"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() < 16 {
+    return Err("sigix: PROXY v2 ヘッダーが短すぎます");
+  }
+  let first = sub16(&data);
+  let total = total_length(&first)?;
+  if data.byte_len() != total {
+    return Err("sigix: PROXY v2 ヘッダーの長さが宣言と一致しません");
+  }
+  let cmd = at(&data, 12) % 16;
+  if cmd == 0 {
+    return Ok(ProxyInfo { local: true, src_ip: None, tls: false });
+  }
+  let fam = at(&data, 13);
+  if fam == 0 {
+    return Ok(ProxyInfo { local: false, src_ip: None, tls: false });
+  }
+  let mut addr_len = 12;
+  if fam == 33 {
+    addr_len = 36;
+  }
+  if total < 16 + addr_len {
+    return Err("sigix: PROXY v2 のアドレスの長さが足りません");
+  }
+  let mut ip = "";
+  if fam == 17 {
+    ip = ipv4_text(&data, 16);
+  } else {
+    ip = ipv6_text(&data, 16);
+  }
+  let tls = scan_tlvs(&data, 16 + addr_len, total)?;
+  return Ok(ProxyInfo { local: false, src_ip: Some(ip), tls: tls });
+}
+
+fn sub16(b: &Bytes) -> Bytes
+  intent "先頭 16 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  return b.slice(0, 16).unwrap_or(Bytes.new());
+}
+
+// ---- 接続の先頭からの読み取り ----
+
+// 先頭の PROXY v2 ヘッダーを、1 バイトも読み過ぎずに読む（残りを `max` にして読むので、後ろの HTTP の要求には触れない）。
+fn read_exact(st: &TcpStream, n: Int) -> Option<Bytes>
+  intent "ちょうど n バイトを読む（相手の終了・失敗なら None）"
+  requires 0 <= n && n <= 65536
+  ensures none
+  effects net.server, task.suspend
+{
+  let mut buf = Bytes.new();
+  while buf.byte_len() < n {
+    match st.read(n - buf.byte_len()) {
+      Err(_) => {
+        return None;
+      }
+      Ok(chunk) => {
+        if chunk.byte_len() == 0 {
+          return None;
+        }
+        buf.extend(&chunk);
+      }
+    }
+  }
+  return Some(buf);
+}
+
+fn read_header(st: &TcpStream) -> Option<ProxyInfo>
+  intent "接続の先頭から PROXY v2 ヘッダーを読んで解釈する（不正・切断は None）"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  match read_exact(&st, 16) {
+    None => {
+      return None;
+    }
+    Some(first) => {
+      match total_length(&first) {
+        Err(_) => {
+          return None;
+        }
+        Ok(total) => {
+          match read_exact(&st, total - 16) {
+            None => {
+              return None;
+            }
+            Some(rest) => {
+              let mut all = first.clone();
+              all.extend(&rest);
+              return match parse_header(&all) {
+                Ok(info) => Some(info),
+                Err(_) => None,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// 受付の結果。`peer` は PROXY v2 が知らせた元の接続元（LOCAL・UNSPEC のときは直前の接続元）、`tls` は前段が TLS を終端したか。
+pub struct Accepted {
+  peer: Option<String>,
+  tls: Bool,
+}
+
+pub fn accept_proxied(st: &TcpStream, trusted: &List<String>, timeout_ms: Int) -> Option<Accepted>
+  intent "PROXY v2 を許す接続の受付。直前の接続元が trusted_proxies に無い・ヘッダーが不正・時間切れなら None（接続を閉じる。fail-closed）"
+  requires 1 <= timeout_ms
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let mut direct = None;
+  match st.peer_addr() {
+    Ok(addr) => {
+      let (ip, _) = addr;
+      direct = Some(normalize_peer(&ip));
+    }
+    Err(_) => {}
+  }
+  match direct.clone() {
+    None => {
+      return None;
+    }
+    Some(ip) => {
+      if !is_trusted(&ip, &trusted) {
+        return None;
+      }
+    }
+  }
+  match task.timeout(timeout_ms, || read_header(&st)) {
+    Some(Some(info)) => {
+      if info.local || info.src_ip.is_none() {
+        return Some(Accepted { peer: direct, tls: false });
+      }
+      return Some(Accepted { peer: info.src_ip.clone(), tls: info.tls });
+    }
+    _ => {
+      return None;
+    }
+  }
+}

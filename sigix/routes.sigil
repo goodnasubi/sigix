@@ -58,6 +58,7 @@ pub struct Settings {
   trusted: List<String>,
   connect_ms: Int,
   read_ms: Int,
+  proxy_protocol: Bool,
   routes: List<Route>,
 }
 
@@ -90,7 +91,7 @@ pub fn single_static(root: &String) -> Settings
 {
   let mut routes = List.new();
   routes.push(static_route(&"/", &root));
-  return Settings { listen: None, max_body: None, trusted: default_trusted(), connect_ms: 3000, read_ms: 30000, routes: routes };
+  return Settings { listen: None, max_body: None, trusted: default_trusted(), connect_ms: 3000, read_ms: 30000, proxy_protocol: false, routes: routes };
 }
 
 fn split_on(b: &Bytes, sep: Int) -> List<Bytes>
@@ -331,6 +332,21 @@ fn str_at(nodes: &List<JsonNode>, i: Int) -> Option<String>
   return match nodes.get(i) {
     Some(n) => match n {
       JsonNode.Str(s) => Some(s.clone()),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+fn bool_at(nodes: &List<JsonNode>, i: Int) -> Option<Bool>
+  intent "ノードが真偽値ならその値"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(i) {
+    Some(n) => match n {
+      JsonNode.Bool(v) => Some(v),
       _ => None,
     },
     None => None,
@@ -774,6 +790,7 @@ pub fn parse_settings(data: &Bytes) -> Result<Settings, String>
   }
   let mut allowed = names(&"listen", &"max_response_body", &"trusted_proxies", &"connect_timeout_ms", &"read_timeout_ms");
   allowed.push("routes");
+  allowed.push("proxy_protocol");
   if !keys_ok(&fields, &allowed) {
     return Err("sigix: 設定ファイルに不明または重複したキーがあります");
   }
@@ -848,6 +865,20 @@ pub fn parse_settings(data: &Bytes) -> Result<Settings, String>
       }
     }
   }
+  let mut proxy_protocol = false;
+  match field(&fields, &"proxy_protocol") {
+    None => {}
+    Some(i) => {
+      match bool_at(&nodes, i) {
+        None => {
+          return Err("sigix: proxy_protocol は真偽値で指定してください");
+        }
+        Some(v) => {
+          proxy_protocol = v;
+        }
+      }
+    }
+  }
   let mut ri = 0;
   match field(&fields, &"routes") {
     Some(i) => {
@@ -877,7 +908,7 @@ pub fn parse_settings(data: &Bytes) -> Result<Settings, String>
     routes = insert_sorted(&routes, r)?;
     k = k + 1;
   }
-  return Ok(Settings { listen: listen, max_body: max_body, trusted: trusted, connect_ms: connect_ms, read_ms: read_ms, routes: routes });
+  return Ok(Settings { listen: listen, max_body: max_body, trusted: trusted, connect_ms: connect_ms, read_ms: read_ms, proxy_protocol: proxy_protocol, routes: routes });
 }
 
 pub fn find_route(settings: &Settings, path: &Bytes) -> Option<Int>

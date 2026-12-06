@@ -55,4 +55,7 @@ echo "=== 6. Running reverse proxy end-to-end tests ==="
 echo "=== 7. Running cache integration tests ==="
 ./tests/e2e_cache.sh "$TMP_DIR/sigix"
 
+echo "=== 8. Running PROXY protocol v2 integration tests ==="
+./tests/e2e_proxy_v2.sh "$TMP_DIR/sigix"
+
 echo "=== All tests passed successfully! Evaluator and native match verified. ==="

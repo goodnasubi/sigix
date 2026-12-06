@@ -1,0 +1,377 @@
+module tests.test_proxyv2
+  targets server
+  trust none
+
+use sigix.headers.Hdr;
+use sigix.headers.HostMode;
+use sigix.headers.header_value;
+use sigix.headers.source_tls;
+use sigix.headers.upstream_headers;
+use sigix.proxyv2.parse_header;
+use sigix.proxyv2.total_length;
+use sigix.routes.parse_settings;
+use tests.support.fail;
+
+// PROXY protocol v2 の解釈（goodnasubi/sigix Issue #9）。ヘッダーは仕様どおりのバイト列を手で組んで試す。
+
+fn header(ver_cmd: Int, fam: Int, body: &Bytes) -> Bytes
+  intent "署名 + 版/命令 + 族 + 長さ + 本体のヘッダーを組む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut h = Bytes.new();
+  h.push(13);
+  h.push(10);
+  h.push(13);
+  h.push(10);
+  h.push(0);
+  h.push(13);
+  h.push(10);
+  h.push(81);
+  h.push(85);
+  h.push(73);
+  h.push(84);
+  h.push(10);
+  h.push(ver_cmd);
+  h.push(fam);
+  h.push(body.byte_len() / 256);
+  h.push(body.byte_len() % 256);
+  h.extend(&body);
+  return h;
+}
+
+fn v4_body(a: Int, b: Int, c: Int, d: Int) -> Bytes
+  intent "TCP over IPv4 のアドレス部（送信元 a.b.c.d:40000、宛先 10.0.0.2:443）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut x = Bytes.new();
+  x.push(a);
+  x.push(b);
+  x.push(c);
+  x.push(d);
+  x.push(10);
+  x.push(0);
+  x.push(0);
+  x.push(2);
+  x.push(156);
+  x.push(64);
+  x.push(1);
+  x.push(187);
+  return x;
+}
+
+fn ssl_tlv(client: Int) -> Bytes
+  intent "PP2_TYPE_SSL の TLV（client ビット・verify 0・SSL_VERSION=TLSv1.3 の副 TLV）"
+  requires none
+  ensures none
+  effects none
+{
+  let ver = "TLSv1.3".as_bytes();
+  let mut t = Bytes.new();
+  t.push(32);
+  let len = 5 + 3 + ver.byte_len();
+  t.push(len / 256);
+  t.push(len % 256);
+  t.push(client);
+  t.push(0);
+  t.push(0);
+  t.push(0);
+  t.push(0);
+  t.push(33);
+  t.push(0);
+  t.push(ver.byte_len());
+  t.extend(&ver);
+  return t;
+}
+
+fn authority_tlv(name: &String) -> Bytes
+  intent "PP2_TYPE_AUTHORITY の TLV"
+  requires none
+  ensures none
+  effects none
+{
+  let b = name.as_bytes();
+  let mut t = Bytes.new();
+  t.push(2);
+  t.push(0);
+  t.push(b.byte_len());
+  t.extend(&b);
+  return t;
+}
+
+fn parses_to(h: &Bytes, ip: &String, tls: Bool) -> Bool
+  intent "解釈に成功し、元の接続元と TLS 終端の有無が期待どおりか"
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_header(&h) {
+    Ok(info) => !info.local && info.src_ip == Some(ip.clone()) && info.tls == tls,
+    Err(_) => false,
+  };
+}
+
+fn rejected(h: &Bytes) -> Bool
+  intent "解釈が拒否されるか"
+  requires none
+  ensures none
+  effects none
+{
+  return parse_header(&h).is_err();
+}
+
+fn has(hs: &List<Hdr>, name: &String, value: &String) -> Bool
+  intent "見出しの一覧に name: value があるか（上流へ送る見出しの確認）"
+  requires none
+  ensures none
+  effects none
+{
+  return match header_value(&hs, &name) {
+    Some(v) => v.to_string_utf8().unwrap_or("") == value,
+    None => false,
+  };
+}
+
+fn v6_body(src_first: Int, src_second: Int, src_last: Int) -> Bytes
+  intent "TCP over IPv6 のアドレス部。送信元は 先頭 2 バイト + 途中のゼロ + 最後の 1 バイト、宛先は ::2、ポートは 40000・443"
+  requires none
+  ensures none
+  effects none
+{
+  let mut x = Bytes.new();
+  x.push(src_first);
+  x.push(src_second);
+  let mut i = 0;
+  while i < 13 {
+    x.push(0);
+    i = i + 1;
+  }
+  x.push(src_last);
+  let mut j = 0;
+  while j < 15 {
+    x.push(0);
+    j = j + 1;
+  }
+  x.push(2);
+  x.push(156);
+  x.push(64);
+  x.push(1);
+  x.push(187);
+  return x;
+}
+
+pub fn run_proxy_v2_tests() -> Bool
+  intent "PROXY protocol v2 の受付の解釈（IPv4・IPv6・SSL TLV・LOCAL・UNSPEC・拒否）をテストする"
+  requires none
+  ensures none
+  effects console
+{
+  // IPv4 + SSL TLV（client に PP2_CLIENT_SSL）+ AUTHORITY
+  let mut body = v4_body(203, 0, 113, 9);
+  body.extend(&authority_tlv(&"example.com"));
+  body.extend(&ssl_tlv(1));
+  if !parses_to(&header(33, 17, &body), &"203.0.113.9", true) {
+    return fail(&"proxyv2: ipv4 + ssl tlv");
+  }
+  // SSL TLV がなければ tls は false
+  if !parses_to(&header(33, 17, &v4_body(198, 51, 100, 7)), &"198.51.100.7", false) {
+    return fail(&"proxyv2: ipv4 without tlv");
+  }
+  // SSL TLV があっても client ビットが立っていなければ false
+  let mut body_no_bit = v4_body(198, 51, 100, 8);
+  body_no_bit.extend(&ssl_tlv(0));
+  if !parses_to(&header(33, 17, &body_no_bit), &"198.51.100.8", false) {
+    return fail(&"proxyv2: ssl tlv without client bit");
+  }
+  // IPv6: ゼロの連続を :: に圧縮した小文字の標準形にそろえる（trusted_proxies の照合は完全一致のため）
+  let mut v6_doc = v6_body(32, 1, 1);
+  v6_doc.extend(&ssl_tlv(1));
+  if !parses_to(&header(33, 33, &v6_doc), &"2001::1", true) {
+    return fail(&"proxyv2: ipv6 compressed");
+  }
+  if !parses_to(&header(33, 33, &v6_body(0, 0, 1)), &"::1", false) {
+    return fail(&"proxyv2: ipv6 loopback");
+  }
+  if !parses_to(&header(33, 33, &v6_body(254, 128, 10)), &"fe80::a", false) {
+    return fail(&"proxyv2: ipv6 link local");
+  }
+
+  // LOCAL は接続元を変えない。UNSPEC は接続元なし
+  match parse_header(&header(32, 0, &Bytes.new())) {
+    Ok(info) => {
+      if !info.local || info.src_ip.is_some() || info.tls {
+        return fail(&"proxyv2: local");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2: local rejected");
+    }
+  }
+  match parse_header(&header(33, 0, &Bytes.new())) {
+    Ok(info) => {
+      if info.local || info.src_ip.is_some() {
+        return fail(&"proxyv2: unspec");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2: unspec rejected");
+    }
+  }
+
+  // 拒否: 署名違い・版違い・命令違い・UDP・UNIX・長さ不足・TLV の長さ超過・全体の上限超過・宣言との不一致
+  let good = header(33, 17, &v4_body(203, 0, 113, 9));
+  let mut bad_sig = good.clone();
+  bad_sig.set(0, 0);
+  if !rejected(&bad_sig) {
+    return fail(&"proxyv2: bad signature");
+  }
+  if !rejected(&header(17, 17, &v4_body(1, 2, 3, 4))) {
+    return fail(&"proxyv2: version 1");
+  }
+  if !rejected(&header(34, 17, &v4_body(1, 2, 3, 4))) {
+    return fail(&"proxyv2: command 2");
+  }
+  if !rejected(&header(33, 18, &v4_body(1, 2, 3, 4))) {
+    return fail(&"proxyv2: udp");
+  }
+  if !rejected(&header(33, 49, &v4_body(1, 2, 3, 4))) {
+    return fail(&"proxyv2: unix");
+  }
+  let mut short = Bytes.new();
+  short.push(1);
+  short.push(2);
+  if !rejected(&header(33, 17, &short)) {
+    return fail(&"proxyv2: short address block");
+  }
+  let mut tlv_over = v4_body(1, 2, 3, 4);
+  tlv_over.push(2);
+  tlv_over.push(0);
+  tlv_over.push(50);
+  tlv_over.push(97);
+  if !rejected(&header(33, 17, &tlv_over)) {
+    return fail(&"proxyv2: tlv length over");
+  }
+  let mut ssl_short = v4_body(1, 2, 3, 4);
+  ssl_short.push(32);
+  ssl_short.push(0);
+  ssl_short.push(2);
+  ssl_short.push(1);
+  ssl_short.push(0);
+  if !rejected(&header(33, 17, &ssl_short)) {
+    return fail(&"proxyv2: ssl tlv too short");
+  }
+  let mut huge = v4_body(1, 2, 3, 4);
+  let mut h = 0;
+  while h < 2100 {
+    huge.push(0);
+    h = h + 1;
+  }
+  let mut first16 = header(33, 17, &huge).slice(0, 16).unwrap_or(Bytes.new());
+  if total_length(&first16).is_ok() {
+    return fail(&"proxyv2: total length cap");
+  }
+  let mut with_extra = good.clone();
+  with_extra.push(0);
+  if !rejected(&with_extra) {
+    return fail(&"proxyv2: trailing byte");
+  }
+  if !rejected(&good.slice(0, 20).unwrap_or(Bytes.new())) {
+    return fail(&"proxyv2: truncated");
+  }
+  first16 = good.slice(0, 16).unwrap_or(Bytes.new());
+  match total_length(&first16) {
+    Ok(n) => {
+      if n != good.byte_len() {
+        return fail(&"proxyv2: total length");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2: total length rejected");
+    }
+  }
+  return true;
+}
+
+pub fn run_proxy_v2_header_tests() -> Bool
+  intent "PROXY v2 の SSL TLV があるときだけ X-Forwarded-Proto が https になることをテストする"
+  requires none
+  ensures none
+  effects console
+{
+  let req = List.new();
+  let tls = source_tls(false, &Some("203.0.113.9"), true);
+  let plain = source_tls(false, &Some("203.0.113.9"), false);
+  let with_tls = upstream_headers(&req, &tls, &HostMode.Preserve, &"127.0.0.1:9000");
+  if !has(&with_tls, &"x-forwarded-proto", &"https") {
+    return fail(&"proxyv2: tls source gives https");
+  }
+  let without = upstream_headers(&req, &plain, &HostMode.Preserve, &"127.0.0.1:9000");
+  if !has(&without, &"x-forwarded-proto", &"http") {
+    return fail(&"proxyv2: plain source gives http");
+  }
+  return true;
+}
+
+fn config_with(extra: &String) -> Bytes
+  intent "最小の設定（静的配信の経路 1 つ）に最上位のキーを足した JSON"
+  requires none
+  ensures none
+  effects none
+{
+  let mut t = Bytes.new();
+  t.extend(&"{".as_bytes());
+  t.extend(&extra.as_bytes());
+  t.extend(&"\"routes\": [{\"prefix\": \"/\", \"type\": \"static\", \"root\": \"/tmp\"}]}".as_bytes());
+  return t;
+}
+
+pub fn run_proxy_v2_config_tests() -> Bool
+  intent "設定ファイルの proxy_protocol（既定は無効・真偽値だけ・不正は起動拒否）をテストする"
+  requires none
+  ensures none
+  effects console
+{
+  match parse_settings(&config_with(&"")) {
+    Ok(st) => {
+      if st.proxy_protocol {
+        return fail(&"proxyv2 config: default must be off");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2 config: base config rejected");
+    }
+  }
+  match parse_settings(&config_with(&"\"proxy_protocol\": true, ")) {
+    Ok(st) => {
+      if !st.proxy_protocol {
+        return fail(&"proxyv2 config: true not applied");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2 config: true rejected");
+    }
+  }
+  match parse_settings(&config_with(&"\"proxy_protocol\": false, ")) {
+    Ok(st) => {
+      if st.proxy_protocol {
+        return fail(&"proxyv2 config: false applied as true");
+      }
+    }
+    Err(_) => {
+      return fail(&"proxyv2 config: false rejected");
+    }
+  }
+  if parse_settings(&config_with(&"\"proxy_protocol\": \"yes\", ")).is_ok() {
+    return fail(&"proxyv2 config: string accepted");
+  }
+  if parse_settings(&config_with(&"\"proxy_protocol\": 1, ")).is_ok() {
+    return fail(&"proxyv2 config: number accepted");
+  }
+  if parse_settings(&config_with(&"\"proxy_protocol\": true, \"proxy_protocol\": true, ")).is_ok() {
+    return fail(&"proxyv2 config: duplicate accepted");
+  }
+  return true;
+}
