@@ -7,6 +7,7 @@ use sigix.config.Config;
 use sigix.config.load_config;
 use sigix.config.parse_listen;
 use sigix.proxy.initial_cursors;
+use sigix.proxyv2.accept_proxied;
 use sigix.routes.Settings;
 use sigix.routes.parse_settings;
 use sigix.routes.single_static;
@@ -68,6 +69,24 @@ fn load_settings(cfg: &Config) -> Result<Settings, String>
         settings.routes.push(static_route(&"/", &cfg.root));
       }
       return Ok(settings);
+    }
+  }
+}
+
+fn take_stream(cell: &Lock<Option<TcpStream>>) -> Option<TcpStream>
+  intent "Lock の中のストリームを取り出す（2 回目以降は None）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match cell.acquire() {
+    Err(_) => {
+      return None;
+    }
+    Ok(g0) => {
+      let mut g = g0;
+      let m = g.get_mut();
+      return m.take();
     }
   }
 }
@@ -145,32 +164,65 @@ fn serve(cfg: &Config, settings: Settings) -> Int
     }
     Ok(listener) => {
       let cursors = Lock.new(initial_cursors(settings.routes.len()));
+      let proxy_protocol = settings.proxy_protocol;
       let shared = SyncShared.new(settings);
       return task.roots(limits.conns(), |g| {
         while true {
           let slot = g.reserve();
           match listener.accept() {
             Ok(stream) => {
-              // 接続元の IP を `http.conn` に渡す前に取る（取れなければ None = 不明・信頼しない）。
-              let mut peer = None;
-              match stream.peer_addr() {
-                Ok(addr) => {
-                  let (ip, _) = addr;
-                  peer = Some(ip);
-                }
-                Err(_) => {}
-              }
-              let conn = http.conn(stream);
               let shared_c = shared.clone();
               let cursors_c = cursors.clone();
-              slot.start(conn, move |c| {
-                http.serve_conn(&c, &limits_for(max_body, handler_ms), |req| {
-                  let st = shared_c.borrow();
-                  return handle(&st, &cursors_c, max_body, &peer, &req);
+              if proxy_protocol {
+                // PROXY protocol v2 を要求する受付: 先頭のヘッダーを読んでから HTTP を解釈する（読み取りは接続ごとのタスクの中）
+                // `run` は値を借りるだけなので、ストリームは Lock の中の Option に入れて取り出す（`HttpConn` はストリームを包んだ後は触れない）
+                let cell = Lock.new(Some(stream));
+                slot.start(cell, move |c| {
+                  match take_stream(&c) {
+                    None => {}
+                    Some(s) => {
+                      match accept_proxied(&s, &shared_c.borrow().trusted, 5000) {
+                        None => {
+                          http.abort_conn(http.conn(s), &limits_for(max_body, handler_ms));
+                        }
+                        Some(acc) => {
+                          let conn = http.conn(s);
+                          http.serve_conn(&conn, &limits_for(max_body, handler_ms), |req| {
+                            let st = shared_c.borrow();
+                            return handle(&st, &cursors_c, max_body, &acc.peer, acc.tls, &req);
+                          });
+                        }
+                      }
+                    }
+                  }
+                }, move |c| {
+                  match take_stream(&c) {
+                    None => {}
+                    Some(s) => {
+                      http.abort_conn(http.conn(s), &limits_for(max_body, handler_ms));
+                    }
+                  }
                 });
-              }, move |c| {
-                http.abort_conn(c, &limits_for(max_body, handler_ms));
-              });
+              } else {
+                // 接続元の IP を `http.conn` に渡す前に取る（取れなければ None = 不明・信頼しない）。
+                let mut peer = None;
+                match stream.peer_addr() {
+                  Ok(addr) => {
+                    let (ip, _) = addr;
+                    peer = Some(ip);
+                  }
+                  Err(_) => {}
+                }
+                let conn = http.conn(stream);
+                slot.start(conn, move |c| {
+                  http.serve_conn(&c, &limits_for(max_body, handler_ms), |req| {
+                    let st = shared_c.borrow();
+                    return handle(&st, &cursors_c, max_body, &peer, false, &req);
+                  });
+                }, move |c| {
+                  http.abort_conn(c, &limits_for(max_body, handler_ms));
+                });
+              }
             }
             Err(_) => {}
           }

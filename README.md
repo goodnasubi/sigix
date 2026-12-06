@@ -68,6 +68,21 @@ Sigil にはまだ argv を直接受ける API が無いため、引数は 1 つ
 - 条件付き GET: 静的ファイルに `ETag`（大きさと更新時刻から作る強い検証子）と `Last-Modified` を付け、`If-None-Match`（優先）・`If-Modified-Since`（IMF-fixdate のみ）が合えば本文を読まずに 304。`File.byte_len` / `File.mtime`（sigil ADR 0049 決定 8）を使う。
 - アクセスログはプロキシの経路だけ末尾に `転送先 上流の状態` が付く: `1763784000 GET /api/v1/users HTTP/1.1 200 1024 127.0.0.1:9000 200`。502 のときの上流の状態は `-`。キャッシュヒット時は転送先が `cache` になる。
 
+## PROXY protocol v2 の受付（aegis-waf など前段の後ろで動かす）
+
+前段（`aegis-waf` など）が、後段への接続の先頭に PROXY protocol v2（TLS 1.3 終端の SSL TLV 付き）のヘッダーを 1 回付け、そのあとに平文の HTTP/1.1 を流す構成に対応する。設定ファイルの最上位に `"proxy_protocol": true` を書くと有効になる（既定は無効。有効にすると、この待ち受けは PROXY v2 の接続だけを受け付ける）。
+
+```json
+{ "listen": "127.0.0.1:8080", "proxy_protocol": true, "trusted_proxies": ["127.0.0.1"], "routes": [ ... ] }
+```
+
+- **前段だけに許す**: 直前の接続元が `trusted_proxies`（既定はループバック）に無い接続は、ヘッダーを読まずに閉じる（任意のクライアントが接続元を偽れないようにするため）。
+- **fail-closed**: 先頭が PROXY v2 でない（ヘッダーなし・署名違い・版違い・PROXY v1・UDP / UNIX・長さの不一致・TLV の長さ超過・全体 2048 バイト超）接続、5 秒以内にヘッダーが届かない接続は、応答せずに閉じる。
+- **読み過ぎない**: ヘッダーは残りの長さを上限にして読むので、後ろの HTTP の要求には触れない。
+- **接続元**: 命令 PROXY（TCP over IPv4 / IPv6）の送信元アドレスを、そのあとの接続元として使う（`trusted_proxies` の照合・`X-Forwarded-For`・アクセスの扱い）。IPv6 は小文字の標準形（`::` 圧縮）にそろえる。命令 LOCAL と UNSPEC は接続元を変えない（直前の接続元のまま）。
+- **TLS 終端**: SSL TLV（0x20）の client に `PP2_CLIENT_SSL`（0x01）があれば、前段が TLS を終端したと見なし、上流への `X-Forwarded-Proto` を `https` にする（なければ従来どおり `http`）。AUTHORITY など、そのほかの TLV は読み飛ばす（長さの検査だけする）。
+- `--root` だけの起動では設定ファイルが無いので有効にできない。`--config` を使う。
+
 ## 任意のキャッシュ連携（ADR 0059 段 4）
 
 プロキシ経路ごとに `sigil-stash-kv` とのキャッシュ連携を任意で有効化できる。
@@ -99,7 +114,7 @@ Sigil にはまだ argv を直接受ける API が無いため、引数は 1 つ
 
 ## 既知の制約・範囲外
 
-- TLS、HTTP/2、gzip、ストリーミング配信（プロキシも静的も全体を読んでから返す）、重み付け・ヘルスチェック・フェイルオーバー、設定の再読込（再起動のみ）。
+- TLS の終端（PROXY v2 で前段が終端したことを知らせるのは受け付ける）、HTTP/2、gzip、ストリーミング配信（プロキシも静的も全体を読んでから返す）、重み付け・ヘルスチェック・フェイルオーバー、設定の再読込（再起動のみ）。
 - 接続元の IP は `TcpStream.peer_addr`（sigil #721）で取り、`trusted_proxies` と照合する（IPv4 は完全一致と CIDR、IPv6 は小文字にそろえた完全一致。IPv4 射影アドレス `::ffff:a.b.c.d` は IPv4 として扱う）。取れなかったときは不明（信頼しない）として、`X-Forwarded-For` を付けない。
 - ETag は大きさと更新時刻（秒）から作る（ADR 0056 決定 5(c)）。同じ秒内に同じ長さで内容だけが変わった場合や、更新時刻を保つデプロイでは、古い検証子が一致して 304 になりうる（nginx / Apache の既定と同じ性質。内容ハッシュにすると 304 でも全体を読むことになるため採らない）。
 - プロキシの読み取り上限は、チャンク形式の応答では枠のオーバーヘッド分（本文の 7 倍まで）広げる。復号後の本文は `max_response_body` で厳密に制限する。
@@ -113,5 +128,5 @@ Sigil にはまだ argv を直接受ける API が無いため、引数は 1 つ
 SIGIL=/path/to/sigil ./test.sh
 ```
 
-`sigil fmt --check`、`sigil check`、SIR 評価器での単体テスト、ネイティブ単体テスト、ネイティブバイナリへの curl 結合テスト（静的配信 `tests/e2e.sh` 55 件、プロキシ `tests/e2e_proxy.sh` 16 件、キャッシュ `tests/e2e_cache.sh` 25 件）を順に実行する。
+`sigil fmt --check`、`sigil check`、SIR 評価器での単体テスト、ネイティブ単体テスト、ネイティブバイナリへの curl 結合テスト（静的配信 `tests/e2e.sh` 55 件、プロキシ `tests/e2e_proxy.sh` 16 件、PROXY v2 `tests/e2e_proxy_v2.sh` 10 件、キャッシュ `tests/e2e_cache.sh` 25 件）を順に実行する。
 CI は sigil の main コミットを固定してコンパイラをビルドし、同じ `test.sh` を実行する（`.github/workflows/ci.yml`）。

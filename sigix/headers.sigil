@@ -29,9 +29,11 @@ pub enum HostMode {
 }
 
 // 接続元の扱い。`trusted` は許可リストに一致したときだけ true。`peer` は直前の接続元の IP（不明なら None）。
+// `tls` は、PROXY protocol v2 の SSL TLV で前段が TLS を終端したと分かっているとき true（`proxy_protocol` を有効にした受付のときだけ）。
 pub struct Source {
   trusted: Bool,
   peer: Option<String>,
+  tls: Bool,
 }
 
 pub fn source(trusted: Bool, peer: &Option<String>) -> Source
@@ -40,7 +42,16 @@ pub fn source(trusted: Bool, peer: &Option<String>) -> Source
   ensures none
   effects none
 {
-  return Source { trusted: trusted, peer: peer.clone() };
+  return Source { trusted: trusted, peer: peer.clone(), tls: false };
+}
+
+pub fn source_tls(trusted: Bool, peer: &Option<String>, tls: Bool) -> Source
+  intent "接続元の扱いを作る（前段が TLS を終端したかを含む）"
+  requires none
+  ensures none
+  effects none
+{
+  return Source { trusted: trusted, peer: peer.clone(), tls: tls };
 }
 
 fn is_hop_by_hop(lname: &String) -> Bool
@@ -223,7 +234,7 @@ fn push_hdr(out: &mut List<Hdr>, name: &String, value: &Bytes)
 // - Host は設定により、届いた値を保つか、転送先の `ホスト:ポート` に書き換える。
 // - 許可リスト外の接続元（または接続元が不明）が送ってきた Forwarded / X-Real-IP / X-Forwarded-* は捨てる。
 //   許可リストの接続元からのものは X-Forwarded-For に直前の接続元 IP を追記し、X-Forwarded-Proto は中継する。
-// - X-Forwarded-Proto は、信頼しない接続元には常に `http`（sigix への接続は平文）で上書きする。
+// - X-Forwarded-Proto は、信頼しない接続元には常に `http`（sigix への接続は平文）で上書きする。PROXY v2 の SSL TLV で TLS 終端が分かっているときは `https`。
 pub fn upstream_headers(req: &List<Hdr>, src: &Source, mode: &HostMode, backend_host: &String) -> List<Hdr>
   intent "要求のヘッダから、上流へ送るヘッダの一覧を作る（ホップバイホップの剥離・Host と X-Forwarded-* の組み直し）"
   requires none
@@ -287,7 +298,10 @@ pub fn upstream_headers(req: &List<Hdr>, src: &Source, mode: &HostMode, backend_
   }
   // X-Forwarded-Proto
   let mut proto = "http".as_bytes();
-  if src.trusted {
+  if src.tls {
+    // 信頼する前段（PROXY v2 を許す接続元）が、TLS 1.3 を終端したと知らせている
+    proto = "https".as_bytes();
+  } else if src.trusted {
     match header_value(&req, &"x-forwarded-proto") {
       Some(v) => {
         if eq_ignore_case(&v, &"https".as_bytes()) {
