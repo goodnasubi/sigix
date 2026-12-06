@@ -1,0 +1,87 @@
+module sigix.static_auth
+  targets server
+  trust none
+
+use sigix.headers.clean_value;
+use sigix.proxy.backend_text;
+use sigix.proxy.exchange;
+use sigix.respparse.expected_total;
+use sigix.respparse.parse_response;
+use sigix.routes.Backend;
+use sigix.routes.Route;
+use sigix.serve.index_of;
+use sigix.serve.serve_target;
+use sigix.target.decode_target;
+use sigix.text.decimal;
+use sigix.text.find_from;
+use sigix.text.sub;
+
+fn auth_request(backend: &Backend, path: &Bytes) -> Bytes
+  intent "設定済みの認可先へ、対象パスだけを本文に持つ固定の要求を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut wire = "POST /static-auth HTTP/1.1\r\nHost: ".as_bytes();
+  wire.extend(&backend_text(&backend).as_bytes());
+  wire.extend(&"\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ".as_bytes());
+  wire.extend(&decimal(path.byte_len()));
+  wire.extend(&"\r\n\r\n".as_bytes());
+  wire.extend(&path);
+  return wire;
+}
+
+fn allowed(wire: &Bytes) -> Bool
+  intent "長さが明示された正しい HTTP 200 と 1 バイトの許可応答だけを受け付ける"
+  requires none
+  ensures none
+  effects none
+{
+  let end = find_from(&wire, &"\r\n".as_bytes(), 0);
+  if end < 13 || !clean_value(&sub(&wire, 0, end)) || expected_total(&wire, false) != wire.byte_len() {
+    return false;
+  }
+  return match parse_response(&wire, false, 1) {
+    Some(res) => res.status == 200 && res.body == "1".as_bytes(),
+    None => false,
+  };
+}
+
+fn denied() -> HttpResponse
+  intent "認可できなかった要求に対する固定の 404"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(404, "Not Found\n".as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}
+
+pub fn protected_response(route: &Route, backend: &Backend, max_body: Int, req: &HttpRequest, rel: &Bytes, path: &Bytes, connect_ms: Int, read_ms: Int) -> HttpResponse
+  intent "静的ファイルを開く前に認可先を参照する。許可を確認できない場合は定型応答を返す"
+  requires 1 <= max_body && 1 <= connect_ms && 1 <= read_ms
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let method = req.method();
+  if method != "GET" && method != "HEAD" {
+    return denied();
+  }
+  match decode_target(&rel) {
+    None => {
+      return denied();
+    }
+    Some(target) => {
+      let mut file = target.rel.clone();
+      if target.dir {
+        file = index_of(&file);
+      }
+      let auth_path = route.prefix.as_bytes().concat(&file.as_bytes());
+      let wire = auth_request(&backend, &auth_path);
+      let answer = exchange(backend.host.clone(), backend.port, wire, false, 1, connect_ms, read_ms);
+      if !allowed(&answer) {
+        return denied();
+      }
+      return serve_target(&route.root, max_body, &req, &target, &path, &None).with_header(&"cache-control", &"no-store".as_bytes());
+    }
+  }
+}

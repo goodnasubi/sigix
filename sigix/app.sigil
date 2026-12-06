@@ -14,6 +14,7 @@ use sigix.routes.Settings;
 use sigix.routes.find_route;
 use sigix.serve.access_line;
 use sigix.serve.static_response_with_cache_control;
+use sigix.static_auth.protected_response;
 use sigix.text.decimal;
 use sigix.text.sub;
 
@@ -112,6 +113,17 @@ pub fn handle(settings: &Settings, cursors: &Lock<List<Int>>, max_body: Int, pee
             return done.res;
           }
           let rel = rest_of(&path, route.prefix.byte_len() - 1);
+          match route.static_auth {
+            None => {}
+            Some(backend) => {
+              let res = protected_response(&route, &backend, max_body, &req, &rel, &path, settings.connect_ms, settings.read_ms);
+              let mut line = decimal(clock.unix_seconds().unwrap_or(0));
+              line.extend(&" static-auth ".as_bytes());
+              line.extend(&decimal(res.status()));
+              console.log(&line.to_string_utf8().unwrap_or("static-auth"));
+              return res;
+            }
+          }
           let res = static_response_with_cache_control(&route.root, max_body, &req, &rel, &path, &route.cache_control);
           console.log(&log_line(&req, &res, &"", 0));
           return res;
