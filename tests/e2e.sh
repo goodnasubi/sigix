@@ -240,4 +240,48 @@ NOW="$(date +%s)"; T="$(head -1 "$LOG" | cut -d' ' -f1)"
 ok "ログは「時刻 メソッド 経路 HTTP版 状態 バイト数」の 1 行 1 要求"
 stop_server
 
+# ---------------------------------------------------------------------------
+echo "=== 7. HLS/MP4 の MIME と静的経路の Cache-Control: no-store"
+printf '#EXTM3U\n' > "$WWW/stream.m3u8"
+printf 'm4s' > "$WWW/seg0.m4s"
+printf 'mp4' > "$WWW/init.mp4"
+PORT=$((20000 + RANDOM % 20000))
+cat > "$WORK/hls.json" <<EOF
+{
+  "listen": "127.0.0.1:$PORT",
+  "routes": [
+    { "prefix": "/hls/", "type": "static", "root": "$WWW", "cache_control": "no-store" },
+    { "prefix": "/", "type": "static", "root": "$WWW" }
+  ]
+}
+EOF
+"$BIN" "[--config=$WORK/hls.json]" >> "$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+for i in $(seq 1 50); do curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/a.txt" && break; sleep 0.2; done
+BASE="http://127.0.0.1:$PORT"
+
+H_M3U8="$(curl -s -D - -o /dev/null "$BASE/hls/stream.m3u8")"
+echo "$H_M3U8" | head -1 | grep -q '^HTTP/1.1 200' || fail "GET /hls/stream.m3u8 の状態"
+echo "$H_M3U8" | grep -qi '^content-type: application/vnd\.apple\.mpegurl' || fail "MIME m3u8"
+echo "$H_M3U8" | grep -qi '^cache-control: no-store' || fail "200 に Cache-Control: no-store が無い"
+
+H_M4S="$(curl -s -D - -o /dev/null "$BASE/hls/seg0.m4s")"
+echo "$H_M4S" | grep -qi '^content-type: video/iso\.segment' || fail "MIME m4s"
+echo "$H_M4S" | grep -qi '^cache-control: no-store' || fail "m4s に Cache-Control: no-store が無い"
+
+H_MP4="$(curl -s -D - -o /dev/null "$BASE/hls/init.mp4")"
+echo "$H_MP4" | grep -qi '^content-type: video/mp4' || fail "MIME mp4"
+echo "$H_MP4" | grep -qi '^cache-control: no-store' || fail "mp4 に Cache-Control: no-store が無い"
+
+ETAG="$(printf '%s' "$H_M3U8" | tr -d '\r' | grep -i '^etag:' | sed 's/^[Ee][Tt][Aa][Gg]: //')"
+[ -n "$ETAG" ] || fail "ETag が取れない"
+H_304="$(curl -s -D - -o /dev/null -H "If-None-Match: $ETAG" "$BASE/hls/stream.m3u8")"
+echo "$H_304" | head -1 | grep -q '^HTTP/1.1 304' || fail "304 にならない"
+echo "$H_304" | grep -qi '^cache-control: no-store' || fail "304 に Cache-Control: no-store が無い"
+
+H_PLAIN="$(curl -s -D - -o /dev/null "$BASE/a.txt")"
+echo "$H_PLAIN" | grep -qi '^cache-control:' && fail "cache_control 未指定経路に Cache-Control が付いている"
+ok "HLS/MP4 の MIME と静的経路の Cache-Control: no-store（200・304）を確認"
+stop_server
+
 echo "全 $PASS 件の結合テストが通った"

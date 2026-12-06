@@ -48,6 +48,24 @@ pub fn run_mime_tests() -> Bool
   if mime_type(&"a.wasm") != "application/wasm" {
     return fail(&"mime: wasm");
   }
+  if mime_type(&"live/index.m3u8") != "application/vnd.apple.mpegurl" {
+    return fail(&"mime: m3u8");
+  }
+  if mime_type(&"LIVE/INDEX.M3U8") != "application/vnd.apple.mpegurl" {
+    return fail(&"mime: m3u8 upper");
+  }
+  if mime_type(&"seg0.m4s") != "video/iso.segment" {
+    return fail(&"mime: m4s");
+  }
+  if mime_type(&"SEG0.M4S") != "video/iso.segment" {
+    return fail(&"mime: m4s upper");
+  }
+  if mime_type(&"init.mp4") != "video/mp4" {
+    return fail(&"mime: mp4");
+  }
+  if mime_type(&"INIT.MP4") != "video/mp4" {
+    return fail(&"mime: mp4 upper");
+  }
   if mime_type(&"a.tar.gz") != "application/octet-stream" {
     return fail(&"mime: unknown last extension");
   }

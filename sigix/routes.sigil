@@ -49,6 +49,7 @@ pub struct Route {
   backends: List<Backend>,
   host_mode: HostMode,
   cache: Option<CacheConfig>,
+  cache_control: Option<String>,
 }
 
 pub struct Settings {
@@ -66,7 +67,7 @@ pub fn static_route(prefix: &String, root: &String) -> Route
   ensures none
   effects none
 {
-  return Route { prefix: prefix.clone(), proxy: false, root: root.clone(), backends: List.new(), host_mode: HostMode.Preserve, cache: None };
+  return Route { prefix: prefix.clone(), proxy: false, root: root.clone(), backends: List.new(), host_mode: HostMode.Preserve, cache: None, cache_control: None };
 }
 
 pub fn default_trusted() -> List<String>
@@ -561,6 +562,27 @@ fn parse_cache_config(nodes: &List<JsonNode>, idx: Int) -> Result<CacheConfig, S
   return Ok(CacheConfig { backend_host: b_host, backend_port: b_port, ttl_sec: ttl_sec });
 }
 
+fn cache_control_ok(s: &String) -> Bool
+  intent "Cache-Control の値として安全か（空でなく、CR/LF や制御文字を含まない）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 32 || c == 127 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
 fn parse_route(nodes: &List<JsonNode>, idx: Int) -> Result<Route, String>
   intent "経路 1 件を読む"
   requires none
@@ -578,8 +600,9 @@ fn parse_route(nodes: &List<JsonNode>, idx: Int) -> Result<Route, String>
   }
   let mut allowed = names(&"prefix", &"type", &"root", &"backends", &"host");
   allowed.push("cache");
+  allowed.push("cache_control");
   if !keys_ok(&fields, &allowed) {
-    return Err("sigix: routes に不明または重複したキーがあります（prefix / type / root / backends / host / cache）");
+    return Err("sigix: routes に不明または重複したキーがあります（prefix / type / root / backends / host / cache / cache_control）");
   }
   let prefix = match field(&fields, &"prefix") {
     Some(i) => str_at(&nodes, i),
@@ -606,11 +629,28 @@ fn parse_route(nodes: &List<JsonNode>, idx: Int) -> Result<Route, String>
     if r.byte_len() == 0 || r.as_bytes().get(0).unwrap_or(0) == 0 {
       return Err("sigix: static の経路には root が必要です");
     }
-    return Ok(static_route(&pfx, &r));
+    let mut cc = None;
+    match field(&fields, &"cache_control") {
+      None => {}
+      Some(ci) => {
+        match str_at(&nodes, ci) {
+          None => {
+            return Err("sigix: cache_control は文字列で指定してください");
+          }
+          Some(v) => {
+            if !cache_control_ok(&v) {
+              return Err("sigix: cache_control の値が不正です（空文字列や制御文字は不可）");
+            }
+            cc = Some(v);
+          }
+        }
+      }
+    }
+    return Ok(Route { prefix: pfx, proxy: false, root: r, backends: List.new(), host_mode: HostMode.Preserve, cache: None, cache_control: cc });
   }
   if k == "proxy" {
-    if field(&fields, &"root").is_some() {
-      return Err("sigix: proxy の経路に root は指定できません");
+    if field(&fields, &"root").is_some() || field(&fields, &"cache_control").is_some() {
+      return Err("sigix: proxy の経路に root / cache_control は指定できません");
     }
     let mut bi = 0;
     match field(&fields, &"backends") {
@@ -644,7 +684,7 @@ fn parse_route(nodes: &List<JsonNode>, idx: Int) -> Result<Route, String>
         cache_cfg = Some(c);
       }
     }
-    return Ok(Route { prefix: pfx, proxy: true, root: "", backends: backends, host_mode: mode, cache: cache_cfg });
+    return Ok(Route { prefix: pfx, proxy: true, root: "", backends: backends, host_mode: mode, cache: cache_cfg, cache_control: None });
   }
   return Err("sigix: type は \"static\" か \"proxy\" です");
 }
@@ -667,10 +707,10 @@ fn insert_sorted(routes: &List<Route>, r: Route) -> Result<List<Route>, String>
           return Err("sigix: 同じ prefix の経路が重複しています");
         }
         if !placed && r.prefix.byte_len() > e.prefix.byte_len() {
-          out.push(Route { prefix: r.prefix.clone(), proxy: r.proxy, root: r.root.clone(), backends: r.backends.clone(), host_mode: r.host_mode.clone(), cache: r.cache.clone() });
+          out.push(Route { prefix: r.prefix.clone(), proxy: r.proxy, root: r.root.clone(), backends: r.backends.clone(), host_mode: r.host_mode.clone(), cache: r.cache.clone(), cache_control: r.cache_control.clone() });
           placed = true;
         }
-        out.push(Route { prefix: e.prefix.clone(), proxy: e.proxy, root: e.root.clone(), backends: e.backends.clone(), host_mode: e.host_mode.clone(), cache: e.cache.clone() });
+        out.push(Route { prefix: e.prefix.clone(), proxy: e.proxy, root: e.root.clone(), backends: e.backends.clone(), host_mode: e.host_mode.clone(), cache: e.cache.clone(), cache_control: e.cache_control.clone() });
       }
     }
     i = i + 1;
