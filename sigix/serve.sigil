@@ -143,23 +143,37 @@ fn plain(status: Int, text: &String) -> HttpResponse
   return HttpResponse.new(status, text.as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes());
 }
 
-fn ok_file(body: Bytes, name: &String, size: Int, mtime: Int) -> HttpResponse
-  intent "200 でファイルの本文を返す。Content-Type は拡張子の表で決め、ETag と Last-Modified を付ける（Content-Length は std.http が付ける）"
+fn with_cache_control(res: HttpResponse, cache_control: &Option<String>) -> HttpResponse
+  intent "cache_control が指定されていれば Cache-Control ヘッダを付ける"
+  requires none
+  ensures none
+  effects none
+{
+  return match cache_control {
+    None => res,
+    Some(v) => res.with_header(&"cache-control", &v.as_bytes()),
+  };
+}
+
+fn ok_file(body: Bytes, name: &String, size: Int, mtime: Int, cache_control: &Option<String>) -> HttpResponse
+  intent "200 でファイルの本文を返す。Content-Type は拡張子の表で決め、ETag と Last-Modified（指定があれば Cache-Control）を付ける（Content-Length は std.http が付ける）"
   requires none
   ensures none
   effects none
 {
   let mime = mime_type(&name);
-  return HttpResponse.new(200, body).with_header(&"content-type", &mime.as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes()).with_header(&"etag", &etag(size, mtime)).with_header(&"last-modified", &http_date(mtime));
+  let res = HttpResponse.new(200, body).with_header(&"content-type", &mime.as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes()).with_header(&"etag", &etag(size, mtime)).with_header(&"last-modified", &http_date(mtime));
+  return with_cache_control(res, &cache_control);
 }
 
-fn not_modified_response(tag: &Bytes, mtime: Int) -> HttpResponse
-  intent "304 Not Modified（本文なし）。ETag と Last-Modified を付ける"
+fn not_modified_response(tag: &Bytes, mtime: Int, cache_control: &Option<String>) -> HttpResponse
+  intent "304 Not Modified（本文なし）。ETag と Last-Modified（指定があれば Cache-Control）を付ける"
   requires none
   ensures none
   effects none
 {
-  return HttpResponse.new(304, Bytes.new()).with_header(&"etag", &tag).with_header(&"last-modified", &http_date(mtime));
+  let res = HttpResponse.new(304, Bytes.new()).with_header(&"etag", &tag).with_header(&"last-modified", &http_date(mtime));
+  return with_cache_control(res, &cache_control);
 }
 
 fn index_of(rel: &String) -> String
@@ -174,7 +188,7 @@ fn index_of(rel: &String) -> String
   return rel.as_bytes().concat(&"/index.html".as_bytes()).to_string_utf8().unwrap_or("index.html");
 }
 
-fn lookup(dir: &Dir, target: &Target, raw_path: &Bytes, max_body: Int, cond: &Cond) -> HttpResponse
+fn lookup(dir: &Dir, target: &Target, raw_path: &Bytes, max_body: Int, cond: &Cond, cache_control: &Option<String>) -> HttpResponse
   intent "検査済みの対象を、公開ルートの `Dir` 起点で応答にする"
   requires 1 <= max_body
   ensures none
@@ -184,16 +198,16 @@ fn lookup(dir: &Dir, target: &Target, raw_path: &Bytes, max_body: Int, cond: &Co
     // ディレクトリの要求: 直下の index.html があれば 200、無ければ 404（403 にしない。存在偵察を防ぐ）。
     let index = index_of(&target.rel);
     return match fetch(&dir, &index, max_body, &cond) {
-      Fetched.Found(body, size, mtime) => ok_file(body, &index, size, mtime),
-      Fetched.NotModified(tag, mtime) => not_modified_response(&tag, mtime),
+      Fetched.Found(body, size, mtime) => ok_file(body, &index, size, mtime, &cache_control),
+      Fetched.NotModified(tag, mtime) => not_modified_response(&tag, mtime, &cache_control),
       Fetched.TooLarge => plain(500, &"Internal Server Error\n"),
       Fetched.Failed => plain(500, &"Internal Server Error\n"),
       _ => plain(404, &"Not Found\n"),
     };
   }
   return match fetch(&dir, &target.rel, max_body, &cond) {
-    Fetched.Found(body, size, mtime) => ok_file(body, &target.rel, size, mtime),
-    Fetched.NotModified(tag, mtime) => not_modified_response(&tag, mtime),
+    Fetched.Found(body, size, mtime) => ok_file(body, &target.rel, size, mtime, &cache_control),
+    Fetched.NotModified(tag, mtime) => not_modified_response(&tag, mtime, &cache_control),
     Fetched.Directory => HttpResponse.new(301, "Moved Permanently\n".as_bytes()).with_header(&"location", &raw_path.concat(&"/".as_bytes())).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes()),
     Fetched.TooLarge => plain(500, &"Internal Server Error\n"),
     Fetched.Failed => plain(500, &"Internal Server Error\n"),
@@ -201,10 +215,10 @@ fn lookup(dir: &Dir, target: &Target, raw_path: &Bytes, max_body: Int, cond: &Co
   };
 }
 
-// 静的配信の本体。rel_path は経路接頭辞を除いた、公開ルートの中の経路（`/` で始まる）。full_path は届いた経路で、301 の
-// Location に使う（接頭辞を含む）。
-pub fn static_response(root: &String, max_body: Int, req: &HttpRequest, rel_path: &Bytes, full_path: &Bytes) -> HttpResponse
-  intent "メソッドと経路を検査し、公開ルートのファイルへ写して応答にする（条件付き GET に対応）"
+// 静的配信の本体（Cache-Control 指定あり）。rel_path は経路接頭辞を除いた、公開ルートの中の経路（`/` で始まる）。
+// full_path は届いた経路で、301 の Location に使う（接頭辞を含む）。
+pub fn static_response_with_cache_control(root: &String, max_body: Int, req: &HttpRequest, rel_path: &Bytes, full_path: &Bytes, cache_control: &Option<String>) -> HttpResponse
+  intent "メソッドと経路を検査し、公開ルートのファイルへ写して応答にする（条件付き GET・任意の Cache-Control に対応）"
   requires 1 <= max_body
   ensures none
   effects fs
@@ -224,13 +238,24 @@ pub fn static_response(root: &String, max_body: Int, req: &HttpRequest, rel_path
           return plain(500, &"Internal Server Error\n");
         }
         Ok(dir) => {
-          let res = lookup(&dir, &target, &full_path, max_body, &cond);
+          let res = lookup(&dir, &target, &full_path, max_body, &cond, &cache_control);
           let _ = dir.close();
           return res;
         }
       }
     }
   }
+}
+
+// 静的配信の本体。rel_path は経路接頭辞を除いた、公開ルートの中の経路（`/` で始まる）。full_path は届いた経路で、301 の
+// Location に使う（接頭辞を含む）。
+pub fn static_response(root: &String, max_body: Int, req: &HttpRequest, rel_path: &Bytes, full_path: &Bytes) -> HttpResponse
+  intent "メソッドと経路を検査し、公開ルートのファイルへ写して応答にする（条件付き GET に対応）"
+  requires 1 <= max_body
+  ensures none
+  effects fs
+{
+  return static_response_with_cache_control(&root, max_body, &req, &rel_path, &full_path, &None);
 }
 
 fn route(root: &String, max_body: Int, req: &HttpRequest) -> HttpResponse

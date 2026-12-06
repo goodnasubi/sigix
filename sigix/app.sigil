@@ -12,7 +12,7 @@ use sigix.proxy.forward;
 use sigix.routes.Settings;
 use sigix.routes.find_route;
 use sigix.serve.access_line;
-use sigix.serve.static_response;
+use sigix.serve.static_response_with_cache_control;
 use sigix.text.decimal;
 use sigix.text.sub;
 
@@ -111,7 +111,7 @@ pub fn handle(settings: &Settings, cursors: &Lock<List<Int>>, max_body: Int, pee
             return done.res;
           }
           let rel = rest_of(&path, route.prefix.byte_len() - 1);
-          let res = static_response(&route.root, max_body, &req, &rel, &path);
+          let res = static_response_with_cache_control(&route.root, max_body, &req, &rel, &path, &route.cache_control);
           console.log(&log_line(&req, &res, &"", 0));
           return res;
         }
